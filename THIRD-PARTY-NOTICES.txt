@@ -1,0 +1,25 @@
+Qubitcoin Studio Community, (c) 2026 Mr. Bone
+Third-party components and their licenses
+
+Trial 3+ CPU miner (App\Trial\qubitcoin-deqode-trial3plus and App\Lab)
+  Based on qubitcoin-miner by the Qubitcoin developers, itself based on
+  cpuminer-opt and cpuminer. GNU GPL version 2.
+  https://github.com/super-quantum/qubitcoin-miner
+  revision 62b3d51395ce2e2bda0d4ca56368842f4c11b6a9
+  Source, patches and build script: App\Source-Trial3plus, App\Lab\Source
+  and App\Lab\deqode\source. Changes (c) 2026 Mr. Bone, GPL-2.
+  GPL-2 text: App\Source-Trial3plus\COPYING
+
+Qubitcoin node (built on your PC, and App\Node-Setup\qubitcoind-turbo,
+App\Lab\pq\engine)
+  Based on Bitcoin Core and Qubitcoin. MIT license.
+  https://github.com/super-quantum/qubitcoin
+  revision 6c4f95a4c9b8975526fc7cb2eb32c721ab178cde
+  Notices: App\Testnet-Setup\COPYING-Qubitcoin.txt, App\Node-Setup\LICENSE
+  Patches: App\Testnet-Setup\cpu-node.patch, App\Source-NodeTurbo
+
+LibreHardwareMonitor and its libraries (App\Sensors)
+  See App\Sensor-Notices.
+
+SRBMiner-MULTI is not included. It is downloaded only when you ask for it,
+from the release page of its author, under its own license and fee.

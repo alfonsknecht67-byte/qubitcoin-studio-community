@@ -1,0 +1,81 @@
+--- a/algo/deqode/deqode-stern.c
++++ b/algo/deqode/deqode-stern.c
+@@ -405,29 +405,28 @@
+       }
+    }
+ 
+-   memset( s->tab, 0, s->tab_words * 8 );
+-   // tab[(j * chunks + c) * 256 + byte] holds the pair (x_j, z_j). Each entry is the entry
+-   // without its lowest set bit XOR that bit's row.
+-   for ( int c = 0; c < s->chunks; c++ )
+-   {
+-      const int start = 8 * c;
+-      const int width = ( s->r - start ) < 8 ? ( s->r - start ) : 8;
+-      const int values = 1 << width;
+-      for ( int value = 1; value < values; value++ )
+-      {
+-         const int low    = value & -value;
+-         const int offset = __builtin_ctz( (unsigned)low );
+-         const uint64_t *u = units + (size_t)( start + offset ) * pw;
+-         for ( size_t j = 0; j < nw; j++ )
++   // Trial 3+: adjacent pairs in each plane. Double the initialized
++   // prefix for each input bit. The last partial byte has a zero tail.
++   for ( size_t j = 0; j < nw; ++j )
++      for ( int c = 0; c < s->chunks; ++c )
++      {
++         uint64_t *row = s->tab + ( j * s->chunks + c ) * 512;
++         const int width = s->r - c*8 < 8 ? s->r - c*8 : 8;
++         row[0] = row[1] = 0;
++         for ( int bit = 0; bit < width; ++bit )
+          {
+-            uint64_t *dst  = s->tab + ( ( j * s->chunks + c ) * 256 + (size_t)value ) * 2;
+-            const uint64_t *prev = s->tab
+-                                 + ( ( j * s->chunks + c ) * 256 + (size_t)( value ^ low ) ) * 2;
+-            dst[0] = prev[0] ^ u[j];
+-            dst[1] = prev[1] ^ u[ nw + j ];
++            const uint64_t *u = units + (size_t)(8*c + bit)*pw;
++            const uint64_t x = u[j], z = u[nw+j];
++            const unsigned delta = 2U << bit;
++            for ( unsigned k = 0; k < delta; k += 2 )
++            {
++               row[delta+k] = row[k] ^ x;
++               row[delta+k+1] = row[k+1] ^ z;
++            }
+          }
+-      }
+-   }
++         if ( width < 8 )
++            memset( row + (2U << width), 0, (512U - (2U << width))*sizeof(*row) );
++      }
+ 
+    free( units ); free( unit_syn ); free( scratch );
+    return true;
+@@ -441,7 +440,13 @@
+ {
+    const int chunks = s->chunks;
+    for ( int c = 0; c < chunks; c++ )
+-      for ( int value = 0; value < 256; value++ )
++   {
++      // Signatures are linear over GF(2). Derive only the basis images.
++      uint32_t *row = s->sig_tab + (size_t)c * 256;
++      const int width = s->r - c*8 < 8 ? s->r - c*8 : 8;
++      const int values = 1 << width;
++      row[0] = 0;
++      for ( int value = 1; value < values; value <<= 1 )
+       {
+          uint32_t signature = 0;
+          for ( int i = 0; i < s->window_bits; i++ )
+@@ -453,8 +458,11 @@
+             if ( ( e[ column < s->n ? 0 : 1 ] >> ( q % 64 ) ) & 1 )
+                signature |= (uint32_t)1 << i;
+          }
+-         s->sig_tab[ (size_t)c * 256 + value ] = signature;
+-      }
++         for ( int k = 0; k < value; ++k )
++            row[k+value] = row[k] ^ signature;
++      }
++      if ( values < 256 ) memset( row+values, 0, (256-values)*sizeof(*row) );
++   }
+ }
+ 
+ /** P(s) = represent(s), interleaved, from the chunk tables. */

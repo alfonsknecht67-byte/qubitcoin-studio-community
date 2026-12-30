@@ -1,0 +1,174 @@
+--- a/algo/deqode/deqode-stern.c
++++ b/algo/deqode/deqode-stern.c
+@@ -973,6 +973,73 @@
+    return __builtin_popcountll(a.x0|a.z0) + __builtin_popcountll(a.x1|a.z1);
+ }
+ 
++#if defined(__BMI2__) && defined(__AVX2__) && !defined(__SHA__) && defined(__x86_64__)
++/* Offline Trial 2. Specialization for the paired solver, n=288 r=187.
++ * Project onto at most 64 distinct physical qubits. Drop all positions in
++ * the collision window from this cheap test to avoid counting fixed zeros.
++ * A restriction of x|z is a LOWER bound, so a failed precheck is definitive.
++ * Every survivor must still pass candidate() on the complete bit vectors.
++ * Keep bucket traversal, callback order and cancellation semantics identical.
++ */
++typedef struct { uint64_t x,z; } dq_hot;
++
++static inline dq_hot dq_hot_pack(const uint64_t *m,const uint64_t *p)
++{
++    dq_hot out={0,0};
++    unsigned used=0;
++    for (unsigned j=0; j<5 && used<64; j++) {
++        out.x |= _pext_u64(p[2*j],m[j]) << used;
++        out.z |= _pext_u64(p[2*j+1],m[j]) << used;
++        used += __builtin_popcountll(m[j]);
++    }
++    return out;
++}
++
++static bool dq_hot_join(struct dq_solver *s, size_t count,
++                        dq_batch_witness_fn on_witness, void *ctx,
++                        const volatile uint8_t *abort_flag, double *progress)
++{
++    const size_t L=s->left_count, R=s->right_count, pw=s->pw;
++    const uint32_t *bucket=s->batch_bucket;
++    uint64_t m[5];
++    memcpy(m,s->pivot_masks,sizeof(m));
++    for (int j=0; j<s->window_bits; ++j) {
++        const unsigned q=(unsigned)s->window_columns[j] % 288U;
++        m[q/64] &= ~(UINT64_C(1) << (q%64));
++    }
++    /* The projection storage is one raw allocation. A compact pass writes
++     * only dq_hot objects, and a standard pass rewrites every entry. */
++    _Static_assert(sizeof(dq_hot)<=sizeof(dq_projection),"storage");
++    dq_hot *hot=(dq_hot *)(void *)s->batch_proj;
++    dq_hot *right=hot+s->batch_cap;
++    for (size_t j=0;j<count;++j) hot[j]=dq_hot_pack(m,s->batch_p+j*pw);
++    for (size_t j=0;j<R;++j) right[j]=dq_hot_pack(m,s->right_p+j*pw);
++    for (size_t li=0;li<L;li++) {
++        if (abort_flag && *abort_flag) {
++            if (progress) *progress=(double)li/(double)L;
++            return false;
++        }
++        const uint64_t *pl=s->left_p+li*pw;
++        const dq_hot l=dq_hot_pack(m,pl);
++        const uint32_t sig=s->left_sig[li];
++        for (size_t ri=0;ri<R;ri++) {
++            const uint32_t key=sig ^ s->right_sig[ri], hi=bucket[key+1];
++            const uint64_t x=l.x^right[ri].x,z=l.z^right[ri].z;
++            for (uint32_t k=bucket[key]; k<hi; ++k) {
++                if (__builtin_expect(__builtin_popcountll((x^hot[k].x)|(z^hot[k].z)) <= s->w,0)
++                    && candidate(s,pl,s->right_p+ri*pw,s->batch_p+(size_t)k*pw)
++                    && on_witness(ctx,s->batch_order[k],s->cand_x,s->cand_z)) {
++                    if (progress) *progress=(double)(li+1)/(double)L;
++                    return true;
++                }
++            }
++        }
++    }
++    if (progress) *progress=1;
++    return false;
++}
++
++#endif
+ static bool projected_join( struct dq_solver *s, dq_batch_witness_fn on_witness,
+                             void *context, const volatile uint8_t *abort_flag, double *progress )
+ {
+@@ -1089,6 +1156,10 @@
+       }
+       if ( needed <= s->proj_capacity )
+       {
++#if defined(__BMI2__) && defined(__AVX2__) && !defined(__SHA__) && defined(__x86_64__)
++         if (s->n==288 && s->r==187 && s->nw==5 && (s->w==35 || s->w==36))
++            return dq_hot_join(s,count,on_witness,context,abort_flag,progress);
++#endif
+          for ( size_t k=0; k<count; ++k ) s->batch_proj[k]=project_qubits(s,bp+k*pw);
+          for ( size_t k=0; k<R; ++k ) s->batch_proj[s->batch_cap+k]=project_qubits(s,s->right_p+k*pw);
+          return projected_join(s,on_witness,context,abort_flag,progress);
+--- a/algo/deqode/deqode-mine.c
++++ b/algo/deqode/deqode-mine.c
+@@ -13,6 +13,66 @@
+ #include "algo/sha/sha256-hash.h"
+ #include "deqode-gate.h"
+ 
++// Eight independent nonces in parallel. Each digest starts from the same
++// 64-byte midstate. Padding lengths include the first 64 bytes.
++#if defined(__AVX2__) && !defined(__SHA__) && defined(__x86_64__)
++static void dq_syndromes_x8( const sha256_context *midstate,
++                             const unsigned char *prefix, uint32_t first,
++                             int r, uint64_t *out )
++{
++   static const unsigned char tag[]="QubitcoinDeqode/syndrome";
++   static _Thread_local bool tag_ready;
++   static _Thread_local sha256_context tagged;
++   if ( !tag_ready )
++   {
++      unsigned char doubled[64];
++      sha256_full( doubled, tag, sizeof(tag)-1 );
++      memcpy( doubled+32, doubled, 32 );
++      sha256_ctx_init( &tagged );
++      sha256_update( &tagged, doubled, 64 );
++      tag_ready=true;
++   }
++   __m256i h[8], tag_state[8], block[16], seed[8], digest[8];
++   for ( int j=0; j<8; ++j )
++   {
++      h[j]=_mm256_set1_epi32(midstate->val[j]);
++      tag_state[j]=_mm256_set1_epi32(tagged.val[j]);
++   }
++   for ( int j=0; j<3; ++j )
++   {
++      uint32_t word;
++      memcpy(&word,prefix+64+4*j,4);
++      block[j]=_mm256_set1_epi32(__builtin_bswap32(word));
++   }
++   uint32_t lanes[8];
++   for ( int i=0; i<8; ++i ) lanes[i]=__builtin_bswap32(first+(uint32_t)i);
++   memcpy(&block[3],lanes,sizeof(lanes));
++   block[4]=_mm256_set1_epi32(0x80000000U);
++   for ( int j=5; j<15; ++j ) block[j]=_mm256_setzero_si256();
++   block[15]=_mm256_set1_epi32(80*8);
++   sha256_8x32_transform_le(seed,block,h);
++   for ( int j=0; j<8; ++j ) block[j]=seed[j];
++   block[8]=_mm256_setzero_si256();
++   block[9]=_mm256_set1_epi32(1); // big-endian stream counter
++   block[10]=_mm256_set1_epi32(0x80000000U);
++   block[15]=_mm256_set1_epi32((64+32+8)*8);
++   sha256_8x32_transform_le(digest,block,tag_state);
++   const size_t words=DQ_WORDS(r);
++   const uint64_t mask=r%64 ? (UINT64_C(1)<<(r%64))-1 : UINT64_MAX;
++   for ( size_t j=0; j<words; ++j )
++   {
++      uint32_t hi[8],lo[8];
++      memcpy(hi,&digest[2*j],sizeof(hi));
++      memcpy(lo,&digest[2*j+1],sizeof(lo));
++      for ( int i=0; i<8; ++i )
++      {
++         const uint64_t v=((uint64_t)hi[i]<<32)|lo[i];
++         out[i*words+j]=(j+1==words) ? (v&mask) : v;
++      }
++   }
++}
++#endif
++
+ // Per-thread state; nothing is shared between threads.
+ typedef struct
+ {
+@@ -237,6 +297,17 @@
+ 
+       const size_t rw = DQ_WORDS( t->params.r );
+       size_t derived = 0;
++#if defined(__AVX2__) && !defined(__SHA__) && defined(__x86_64__)
++      if ( t->params.n == 288 && t->params.r == 187 && (t->params.w == 35 || t->params.w == 36 || t->params.w == 44) )
++      {
++         for ( ; batch-derived >= 8; derived+=8 )
++         {
++            if ( ( derived & 0xFFF ) == 0 && work_restart[thr_id].restart ) break;
++            dq_syndromes_x8(&t->midstate,t->prefix,n+(uint32_t)derived,
++                            t->params.r,t->syndromes+derived*rw);
++         }
++      }
++#endif
+       for ( ; derived < batch; derived++ )
+       {
+          if ( ( derived & 0xFFF ) == 0 && work_restart[ thr_id ].restart ) break;

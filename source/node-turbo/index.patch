@@ -1,0 +1,189 @@
+diff --git a/src/init.cpp b/src/init.cpp
+index 7df298b..fa69fc5 100644
+--- a/src/init.cpp
++++ b/src/init.cpp
+@@ -490,6 +490,7 @@ void SetupServerArgs(ArgsManager& argsman)
+     argsman.AddArg("-maxorphantx=<n>", strprintf("Keep at most <n> unconnectable transactions in memory (default: %u)", DEFAULT_MAX_ORPHAN_TRANSACTIONS), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+     argsman.AddArg("-mempoolexpiry=<n>", strprintf("Do not keep transactions in the mempool longer than <n> hours (default: %u)", DEFAULT_MEMPOOL_EXPIRY_HOURS), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+     argsman.AddArg("-minimumchainwork=<hex>", strprintf("Minimum work assumed to exist on a valid chain in hex (default: %s, testnet: %s, signet: %s)", defaultChainParams->GetConsensus().nMinimumChainWork.GetHex(), testnetChainParams->GetConsensus().nMinimumChainWork.GetHex(), signetChainParams->GetConsensus().nMinimumChainWork.GetHex()), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::OPTIONS);
++    argsman.AddArg("-indexhashthreads=<n>", "CPU threads for checking stored block headers at startup (1-16, default: 16)", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+     argsman.AddArg("-par=<n>", strprintf("Set the number of script verification threads (0 = auto, up to %d, <0 = leave that many cores free, default: %d)",
+         MAX_SCRIPTCHECK_THREADS, DEFAULT_SCRIPTCHECK_THREADS), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+     argsman.AddArg("-persistmempool", strprintf("Whether to save the mempool on shutdown and load on restart (default: %u)", DEFAULT_PERSIST_MEMPOOL), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+diff --git a/src/node/blockstorage.cpp b/src/node/blockstorage.cpp
+index 9dae65a..c080d8c 100644
+--- a/src/node/blockstorage.cpp
++++ b/src/node/blockstorage.cpp
+@@ -38,6 +38,11 @@
+ #include <util/translation.h>
+ #include <validation.h>
+ 
++#include <common/args.h>
++#include <algorithm>
++#include <chrono>
++#include <deque>
++#include <future>
+ #include <map>
+ #include <unordered_map>
+ 
+@@ -110,56 +115,115 @@ bool BlockTreeDB::LoadBlockIndexGuts(const Consensus::Params& consensusParams, s
+     std::unique_ptr<CDBIterator> pcursor(NewIterator());
+     pcursor->Seek(std::make_pair(DB_BLOCK_INDEX, uint256()));
+ 
+-    // Load m_block_index
+-    while (pcursor->Valid()) {
+-        if (interrupt) return false;
+-        std::pair<uint8_t, uint256> key;
+-        if (pcursor->GetKey(key) && key.first == DB_BLOCK_INDEX) {
+-            CDiskBlockIndex diskindex;
+-            if (pcursor->GetValue(diskindex)) {
+-                // Construct block index object
+-                CBlockIndex* pindexNew = insertBlockIndex(diskindex.ConstructBlockHash());
+-                pindexNew->pprev          = insertBlockIndex(diskindex.hashPrev);
+-                pindexNew->nHeight        = diskindex.nHeight;
+-                pindexNew->nFile          = diskindex.nFile;
+-                pindexNew->nDataPos       = diskindex.nDataPos;
+-                pindexNew->nUndoPos       = diskindex.nUndoPos;
+-                pindexNew->nVersion       = diskindex.nVersion;
+-                pindexNew->hashMerkleRoot = diskindex.hashMerkleRoot;
+-                pindexNew->nTime          = diskindex.nTime;
+-                pindexNew->nBits          = diskindex.nBits;
+-                pindexNew->nNonce         = diskindex.nNonce;
+-                pindexNew->vTaskData      = diskindex.vTaskData;
+-                pindexNew->nStatus        = diskindex.nStatus;
+-                pindexNew->nTx            = diskindex.nTx;
+-
+-                CBlockHeader header;
+-                header.nVersion = diskindex.nVersion;
+-                header.hashPrevBlock = diskindex.hashPrev;
+-                header.hashMerkleRoot = diskindex.hashMerkleRoot;
+-                header.nTime = diskindex.nTime;
+-                header.nBits = diskindex.nBits;
+-                header.nNonce = diskindex.nNonce;
+-                header.vTaskData = diskindex.vTaskData;
+-                // Task 0's proof of work is the block hash, which was computed above.
+-                const bool pow_ok{DecodeTaskId(header.nVersion) == POW_DEFAULT_TASK_ID ?
+-                                      CheckProofOfWork(pindexNew->GetBlockHash(), header.nBits, consensusParams) :
+-                                      CheckTaskProofOfWork(header, consensusParams)};
+-                if (!pow_ok) {
+-                    LogError("%s: CheckTaskProofOfWork failed: %s\n", __func__, pindexNew->ToString());
+-                    return false;
+-                }
+-
+-                pcursor->Next();
+-            } else {
++    // Keep database iteration and all index mutations on the thread holding cs_main.
++    // The workers only read immutable, already deserialized headers.
++    const auto requested = gArgs.GetIntArg("-indexhashthreads", 16);
++    if (requested < 1 || requested > 16) {
++        LogError("Invalid -indexhashthreads (allowed: 1 to 16)\n");
++        return false;
++    }
++    const size_t width = static_cast<size_t>(requested);
++    struct Row {
++        CDiskBlockIndex disk;
++        uint256 key;
++        uint256 hash;
++    };
++    using Clock = std::chrono::steady_clock;
++    const auto start = Clock::now();
++    size_t done{0};
++    std::deque<Row> rows;
++    bool end{false};
++    LogPrintf("StudioIndex start threads=%u\n", width);
++    while (!end) {
++        rows.clear();
++        while (rows.size() < 512) {
++            if (interrupt) return false;
++            if (!pcursor->Valid()) { end = true; break; }
++            // Other record classes after the block range have shorter keys.
++            uint8_t prefix{};
++            if (!pcursor->GetKey(prefix)) return false;
++            if (prefix != DB_BLOCK_INDEX) { end = true; break; }
++            std::pair<uint8_t, uint256> key;
++            if (!pcursor->GetKey(key)) {
++                LogError("%s: failed to read index key\n", __func__);
++                return false;
++            }
++            if (key.first != DB_BLOCK_INDEX) return false;
++            auto& row = rows.emplace_back();
++            row.key = key.second;
++            if (!pcursor->GetValue(row.disk)) {
+                 LogError("%s: failed to read value\n", __func__);
+                 return false;
+             }
+-        } else {
+-            break;
++            pcursor->Next();
+         }
+-    }
++        if (rows.empty()) break;
++        const size_t lanes = std::min(width, rows.size());
++        const auto compute = [&](size_t lane) {
++            for (size_t i = lane; i < rows.size(); i += lanes) {
++                if (interrupt) return;
++                rows[i].hash = rows[i].disk.ConstructBlockHash();
++            }
++        };
++        try {
++            std::vector<std::future<void>> workers;
++            for (size_t lane = 1; lane < lanes; ++lane)
++                workers.push_back(std::async(std::launch::async, compute, lane));
++            compute(0);
++            for (auto& f : workers) f.get();
++        } catch (const std::exception& e) {
++            LogError("StudioIndex worker error: %s\n", e.what());
++            return false;
++        }
++        for (const auto& row : rows) {
++            if (interrupt) return false;
++            if (row.hash != row.key) {
++                LogError("StudioIndex header hash disagrees with stored key at height %d\n", row.disk.nHeight);
++                return false;
++            }
++            const auto& diskindex = row.disk;
++            // Construct block index object
++            CBlockIndex* pindexNew = insertBlockIndex(row.hash);
++            pindexNew->pprev          = insertBlockIndex(diskindex.hashPrev);
++            pindexNew->nHeight        = diskindex.nHeight;
++            pindexNew->nFile          = diskindex.nFile;
++            pindexNew->nDataPos       = diskindex.nDataPos;
++            pindexNew->nUndoPos       = diskindex.nUndoPos;
++            pindexNew->nVersion       = diskindex.nVersion;
++            pindexNew->hashMerkleRoot = diskindex.hashMerkleRoot;
++            pindexNew->nTime          = diskindex.nTime;
++            pindexNew->nBits          = diskindex.nBits;
++            pindexNew->nNonce         = diskindex.nNonce;
++            pindexNew->vTaskData      = diskindex.vTaskData;
++            pindexNew->nStatus        = diskindex.nStatus;
++            pindexNew->nTx            = diskindex.nTx;
++
++            CBlockHeader header;
++            header.nVersion = diskindex.nVersion;
++            header.hashPrevBlock = diskindex.hashPrev;
++            header.hashMerkleRoot = diskindex.hashMerkleRoot;
++            header.nTime = diskindex.nTime;
++            header.nBits = diskindex.nBits;
++            header.nNonce = diskindex.nNonce;
++            header.vTaskData = diskindex.vTaskData;
++            // Task 0's proof of work is the block hash, which was computed above.
++            const bool pow_ok{DecodeTaskId(header.nVersion) == POW_DEFAULT_TASK_ID ?
++                                  CheckProofOfWork(pindexNew->GetBlockHash(), header.nBits, consensusParams) :
++                                  CheckTaskProofOfWork(header, consensusParams)};
++            if (!pow_ok) {
++                LogError("%s: CheckTaskProofOfWork failed: %s\n", __func__, pindexNew->ToString());
++                return false;
++            }
+ 
++        }
++        done += rows.size();
++        if (done == 512 || done % 2048 == 0) {
++            LogPrintf("StudioIndex verified=%u elapsed_ms=%d\n", done,
++                      std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-start).count());
++        }
++    }
++    LogPrintf("StudioIndex complete=%u elapsed_ms=%d\n", done,
++              std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-start).count());
+     return true;
+ }
+ } // namespace kernel

@@ -1,0 +1,38 @@
+--- a/algo/deqode/deqode-mine.c
++++ b/algo/deqode/deqode-mine.c
+@@ -120,6 +120,8 @@
+    bool solved;
+ } dq_attempt;
+ 
++#include "witness52.h"
++
+ /** Try a witness against the acceptance target; submit it if it wins. */
+ static bool on_witness( void *context, size_t index, const uint64_t *x, const uint64_t *z )
+ {
+@@ -136,7 +138,9 @@
+    // SHA256(prefix80 || witness), without the length byte the serialization adds.
+    hash_from_midstate( t, t->witness, t->witness_bytes, hash );
+ 
+-   if ( !valid_hash( hash, a->target ) ) return false;
++   const bool passes = valid_hash( hash, a->target );
++   wm_proof( a->mythr->id, t, passes );
++   if ( !passes ) return false;
+    if ( opt_benchmark ) return false;
+ 
+    a->work->data[19] = bswap_32( nonce );
+@@ -252,6 +256,7 @@
+ 
+    // The header in serialization order.
+    v128_bswap32_80( t->prefix, pdata );
++   wm_job( thr_id, t, work->task_target );
+ 
+    // The code is seeded by hashPrevBlock.
+    if ( !t->have_code
+@@ -341,6 +346,7 @@
+ done:
+    // Counted in nonces (decoding attempts), not hashes.
+    *hashes_done = (uint64_t)( searched + 0.5 );
++   wm_count( thr_id, *hashes_done );
+    pdata[19] = n;
+    return 0;
+ }

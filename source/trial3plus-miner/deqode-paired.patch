@@ -1,0 +1,261 @@
+--- a/algo/deqode/deqode-stern.c
++++ b/algo/deqode/deqode-stern.c
+@@ -49,6 +49,10 @@
+    const uint64_t *p;     // err ^ represent(syn), interleaved, pw words
+ } dq_symbol;
+ 
++// Exact 128-qubit projection. Its weight is a lower bound, never a proof.
++// The ordinary full-size witness test still guards every returned solution.
++typedef struct { uint64_t x0, z0, x1, z1; } dq_projection;
++
+ struct dq_solver
+ {
+    dq_tuning tuning;
+@@ -113,6 +117,11 @@
+    uint64_t *unit;            // 2nw, one represented unit syndrome
+ 
+    bool have_set;
++   bool paired;
++   bool use_projection;
++   uint64_t pivot_masks[DQ_WORDS(DQ_MAX_QUBITS)];
++   dq_projection *batch_proj;
++   size_t proj_capacity;
+ };
+ 
+ //////////////////////////////////////////////////////////////////////////////////////////
+@@ -164,6 +173,16 @@
+ 
+ void dq_solver_autotune( dq_tuning *tuning, const dq_params *params )
+ {
++   // Lower-order lists permit more nonce coverage for the large GF(4) workload.
++   // Preserve the smaller stock workloads and user-supplied tuning.
++   if ( params->r >= 160 && params->r <= 248 && params->n > params->r &&
++        params->w >= 24 && tuning->left_order <= 0 && tuning->right_order <= 0 )
++   {
++      tuning->left_order = 1;
++      tuning->right_order = 1;
++      if ( tuning->window_bits <= 0 ) tuning->window_bits = 8;
++      if ( tuning->batch <= 0 ) tuning->batch = 8192;
++   }
+    // p = 2 + 2 measured best from n = 112 to 160.
+    if ( tuning->left_order <= 0 && tuning->right_order <= 0 )
+    {
+@@ -214,6 +233,7 @@
+    free( s->bucket );
+    free( s->batch_sig );   free( s->batch_order ); free( s->batch_p );
+    free( s->batch_bucket );
++   free( s->batch_proj );
+    free( s->scratch_syn ); free( s->target_p );
+    free( s->cand_x );      free( s->cand_z );      free( s->unit );
+    if ( s->pool )
+@@ -246,6 +266,7 @@
+    s->n  = params->n;
+    s->r  = params->r;
+    s->w  = params->w;
++   s->paired = params->r >= 160 && params->r <= 248 && params->n > params->r && params->w >= 24;
+    s->nw = DQ_WORDS( params->n );
+    s->pw = 2 * s->nw;
+    s->rw = DQ_WORDS( params->r );
+@@ -317,7 +338,7 @@
+  * Add a column to the elimination, keyed by highest set bit, keeping the Pauli that
+  * produced each pivot. Returns true if the column was independent.
+  */
+-static bool basis_add( struct dq_solver *s, int column )
++static bool basis_add( struct dq_solver *s, int column, int *inserted )
+ {
+    const size_t rw = s->rw, pw = s->pw;
+    uint64_t *value   = s->scratch_syn;
+@@ -340,6 +361,7 @@
+       if ( !s->basis_used[ pivot ] )
+       {
+          s->basis_used[ pivot ] = 1;
++         if ( inserted ) *inserted = pivot;
+          memcpy( s->basis_vec + (size_t)pivot * rw, value,   rw * 8 );
+          memcpy( s->basis_wit + (size_t)pivot * pw, witness, pw * 8 );
+          return true;
+@@ -517,6 +539,8 @@
+    }
+ 
+    int filled = 0;
++   // For odd windows suppress the unpaired basis qubit before splitting a pair.
++   if ( s->paired && ns && (s->window_bits & 1) ) s->window_columns[filled++] = singles[--ns];
+    for ( int i = 0; i < np && filled < s->window_bits; i++ )
+    {
+       s->window_columns[ filled++ ] = paired[i];
+@@ -732,8 +756,9 @@
+    s->have_set = false;
+ 
+    const size_t n2 = 2 * (size_t)s->n;
+-   for ( size_t i = 0; i < n2; i++ ) s->order[i] = (int)i;
+-   for ( size_t i = n2; i > 1; i-- )
++   const size_t choices = s->paired ? (size_t)s->n : n2;
++   for ( size_t i = 0; i < choices; i++ ) s->order[i] = (int)i;
++   for ( size_t i = choices; i > 1; i-- )
+    {
+       const size_t j = (size_t)( dq_rand( s ) % (uint64_t)i );
+       const int t = s->order[i-1]; s->order[i-1] = s->order[j]; s->order[j] = t;
+@@ -742,12 +767,44 @@
+    memset( s->basis_used, 0, (size_t)s->r );
+    memset( s->independent, 0, n2 );
+    int rank = 0;
+-   // Offer every column; the dependent ones are the free columns for the pattern lists.
+-   for ( size_t i = 0; i < n2; i++ )
+-   {
+-      const int column = s->order[i];
+-      if ( basis_add( s, column ) ) { s->independent[ column ] = 1; rank++; }
+-   }
++   if ( s->paired )
++   {
++      // Prefer both X and Z on a qubit. Their union costs at most one unit
++      // of Pauli weight. A failed second insertion modifies no older row,
++      // so the first can be rolled back by retiring that one pivot.
++      for ( int i = 0; i < s->n && rank + 2 <= s->r; ++i )
++      {
++         int pivot;
++         const int q = s->order[i];
++         if ( !basis_add( s, q, &pivot ) ) continue;
++         if ( !basis_add( s, q + s->n, NULL ) )
++         {
++            s->basis_used[pivot] = 0;
++            continue;
++         }
++         s->independent[q] = s->independent[q + s->n] = 1;
++         rank += 2;
++      }
++   }
++   // Fill an odd rank or an incomplete paired basis from individual columns.
++   for ( size_t i = 0; i < n2 && rank < s->r; i++ )
++   {
++      const int column = s->paired ? s->order[i / 2] + (i % 2 ? s->n : 0) : s->order[i];
++      if ( !s->independent[column] && basis_add( s, column, NULL ) )
++      { s->independent[ column ] = 1; rank++; }
++   }
++   memset( s->pivot_masks, 0, sizeof(s->pivot_masks) );
++   size_t pivot_qubits = 0;
++   for ( int q = 0; q < s->n; ++q )
++      if ( s->independent[q] || s->independent[q+s->n] )
++      {
++         s->pivot_masks[q/64] |= UINT64_C(1) << (q%64);
++         ++pivot_qubits;
++      }
++   s->use_projection = s->paired && pivot_qubits <= 128;
++#ifdef DQ_CHECK_FULL_JOIN
++   s->use_projection = false;
++#endif
+    if ( rank != s->r ) return false;   // the code's syndrome map is not onto
+ 
+    if ( !build_tables( s ) )  return false;
+@@ -866,6 +923,91 @@
+       s->batch_slots = s->bucket_slots;
+    }
+    return true;
++}
++
++
++// Map both masks of each pivot qubit to the same packed position.
++// Always keep a portable fallback when BMI2 is unavailable.
++static inline dq_projection project_qubits( const struct dq_solver *s, const uint64_t *p )
++{
++   uint64_t x[2] = {0,0}, z[2] = {0,0};
++   unsigned pos = 0;
++   for ( size_t word=0; word<s->nw; ++word )
++   {
++      uint64_t m = s->pivot_masks[word];
++#if defined(__BMI2__)
++      // On CPUs with bit extraction, use one operation per plane and word.
++      unsigned used = __builtin_popcountll(m);
++      if ( !used ) continue;
++      const uint64_t vx = _pext_u64(p[2*word],m), vz = _pext_u64(p[2*word+1],m);
++      const unsigned sh=pos%64;
++      x[pos/64] |= vx << sh;
++      z[pos/64] |= vz << sh;
++      if ( used+sh>64 )
++      {
++         x[1] |= vx >> (64-sh);
++         z[1] |= vz >> (64-sh);
++      }
++      pos += used;
++#else
++      while ( m )
++      {
++         const unsigned bit = __builtin_ctzll(m);
++         x[pos/64] |= ((p[word*2] >> bit) & 1) << (pos%64);
++         z[pos/64] |= ((p[word*2+1] >> bit) & 1) << (pos%64);
++         m &= m-1;
++         ++pos;
++      }
++#endif
++   }
++   return (dq_projection){x[0],z[0],x[1],z[1]};
++}
++
++static inline dq_projection projection_xor( dq_projection a, dq_projection b )
++{
++   return (dq_projection){a.x0^b.x0, a.z0^b.z0, a.x1^b.x1, a.z1^b.z1};
++}
++
++static inline int projection_weight( dq_projection a )
++{
++   return __builtin_popcountll(a.x0|a.z0) + __builtin_popcountll(a.x1|a.z1);
++}
++
++static bool projected_join( struct dq_solver *s, dq_batch_witness_fn on_witness,
++                            void *context, const volatile uint8_t *abort_flag, double *progress )
++{
++   const size_t L=s->left_count, R=s->right_count, pw=s->pw;
++   const uint32_t *bucket=s->batch_bucket;
++   const dq_projection *proj=s->batch_proj;
++   const dq_projection *right=proj+s->batch_cap;
++   for ( size_t li=0; li<L; ++li )
++   {
++      if ( abort_flag && *abort_flag )
++      {
++         if ( progress ) *progress = (double)li/(double)L;
++         return false;
++      }
++      const uint32_t lsig=s->left_sig[li];
++      const uint64_t *pl=s->left_p+li*pw;
++      const dq_projection left=project_qubits(s,pl);
++      for ( size_t ri=0; ri<R; ++ri )
++      {
++         const uint32_t key=lsig^s->right_sig[ri], hi=bucket[key+1];
++         const dq_projection pair=projection_xor(left,right[ri]);
++         for ( uint32_t k=bucket[key]; k<hi; ++k )
++         {
++            if ( projection_weight(projection_xor(pair,proj[k])) <= s->w &&
++                 candidate(s,pl,s->right_p+ri*pw,s->batch_p+(size_t)k*pw) &&
++                 on_witness(context,s->batch_order[k],s->cand_x,s->cand_z) )
++            {
++               if ( progress ) *progress=(double)(li+1)/(double)L;
++               return true;
++            }
++         }
++      }
++   }
++   if ( progress ) *progress=1;
++   return false;
+ }
+ 
+ bool dq_solver_join_batch( struct dq_solver *s, const uint64_t *syndromes, size_t count,
+@@ -937,6 +1079,21 @@
+    }
+    memmove( bucket + 1, bucket, ( slots - 1 ) * sizeof(uint32_t) );
+    bucket[0] = 0;
++   if ( s->use_projection && s->batch_cap<=65536 && R<=65536 )
++   {
++      const size_t needed=s->batch_cap+R;
++      if ( needed > s->proj_capacity )
++      {
++         dq_projection *mem=realloc(s->batch_proj,needed*sizeof(*mem));
++         if ( mem ) { s->batch_proj=mem; s->proj_capacity=needed; }
++      }
++      if ( needed <= s->proj_capacity )
++      {
++         for ( size_t k=0; k<count; ++k ) s->batch_proj[k]=project_qubits(s,bp+k*pw);
++         for ( size_t k=0; k<R; ++k ) s->batch_proj[s->batch_cap+k]=project_qubits(s,s->right_p+k*pw);
++         return projected_join(s,on_witness,context,abort_flag,progress);
++      }
++   }
+ 
+    for ( size_t li = 0; li < L; li++ )
+    {

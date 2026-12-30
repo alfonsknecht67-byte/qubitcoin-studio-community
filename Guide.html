@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="author" content="Mr. Bone"><meta name="copyright" content="© 2026 Mr. Bone"><title>Qubitcoin Studio · Guide</title>
+<style>
+body{margin:0;background:#0B1718;color:#EDF5F5;font:16px/1.6 "Segoe UI",sans-serif}
+main{max-width:860px;margin:auto;padding:28px 20px 60px}h1{font-size:32px;margin:0}h2{margin:38px 0 8px;font-size:23px;color:#8BE8C7}h3{margin:22px 0 4px;font-size:17px}
+a{color:#98CAFF}nav{margin:18px 0;padding:14px 18px;background:#112325;border:1px solid #284144;border-radius:12px}nav a{margin-right:16px;display:inline-block}
+.box{background:#112325;border:1px solid #284144;border-radius:12px;padding:14px 20px;margin:14px 0}.warn{border-color:#F4C582}li{margin:6px 0}code{background:#23403D;padding:1px 6px;border-radius:5px}
+footer{margin-top:44px;border-top:1px solid #284144;padding-top:14px;color:#ACC1C1}.sub{color:#ACC1C1}
+</style></head><body><main>
+<p class="sub">Community edition 0.8.5.42 · © 2026 Mr. Bone</p>
+<h1>Qubitcoin Studio</h1>
+<p>Mine DeQode on Testnet with your CPU, mine QHash on Mainnet with your graphics card, and try the Research Lab.</p>
+<nav><a href="#start">Quick start</a><a href="#warning">Windows warning</a><a href="#testnet">Testnet</a><a href="#temperature">Temperature</a><a href="#mainnet">Mainnet</a><a href="#pool">Pool</a><a href="#existing">Existing kit</a><a href="#lab">Research Lab</a><a href="#troubleshooting">Troubleshooting</a><a href="#license">License</a></nav>
+
+<h2 id="start">Quick start</h2>
+<ol><li>Extract the <strong>whole ZIP</strong> to a folder on drive C:, for example your desktop.</li>
+<li>Open <strong>Qubitcoin Studio.exe</strong>.</li>
+<li>Click <strong>Set up everything</strong>. Windows asks for your permission. Click <strong>Yes</strong>.</li>
+<li>Wait until Studio says <strong>Everything is ready</strong>. Then click <strong>Open the Testnet miner</strong>.</li></ol>
+<p>You need 64-bit Windows 10 (version 2004 or newer) or Windows 11, an Intel or AMD CPU with AVX2 and AES, 8 GB of memory (16 GB is better) and 25 GB of free space.</p>
+
+<h2 id="warning">Windows may show a warning</h2>
+<div class="box warn"><p><strong>Windows may show a warning.</strong> Qubitcoin Studio is a private project and not code-signed, so Windows SmartScreen may say “Windows protected your PC”. Only continue if you got the ZIP from the original source and the SHA-256 checksum matches the published one. Then click <strong>More info → Run anyway</strong>. Do not turn off your antivirus. If it reports a threat, stop and ask first. Studio never asks for your seed or private keys. © 2026 Mr. Bone</p></div>
+<p>To see the checksum of your download, open PowerShell in the folder of the ZIP and enter:<br><code>Get-FileHash .\Qubitcoin-Studio-Community-0.8.5.42.zip</code></p>
+
+<h2 id="testnet">Testnet setup and mining</h2>
+<p>The setup runs by itself and shows its current step:</p>
+<ol><li>It checks Windows.</li><li>It installs WSL, the Linux part of Windows, if it is missing. This is where Windows asks for permission.</li><li>It installs a separate Ubuntu named <strong>QTC-Testnet-Kit</strong>.</li><li>It downloads the build tools.</li><li>It builds the Testnet node from the official source code. This is the longest step.</li><li>It builds the standard miner, which stays off.</li><li>It starts the node and creates a new Testnet wallet on your PC.</li><li>It waits until the node is synced.</li></ol>
+<p><strong>Restart:</strong> if Windows needs a restart, Studio tells you. Restart, open Studio again, and the setup continues by itself.</p>
+<p><strong>Try again:</strong> if a step fails, for example because the internet connection dropped, click <strong>Try again</strong>. Finished steps are skipped.</p>
+<p>The setup never starts mining. Other Ubuntu installations, nodes and wallets are not changed.</p>
+<h3>Start mining</h3>
+<ol><li>Open <strong>Testnet → Miner</strong>.</li><li>Choose the number of workers. One worker uses one CPU thread. Use fewer workers if you want to keep working on the PC.</li><li>Click the start button. The miner is <strong>Trial 3+</strong>. Studio checks its SHA-256 before every start.</li><li>Stop with the stop button. Closing the window is blocked while mining runs.</li></ol>
+<p>Every solution is checked a second time by an independent verifier. When the network accepts one of your blocks, a sound plays and the block appears under payouts. The forecast is only an estimate. Testnet coins have no value.</p>
+
+<h2 id="temperature">Temperature and protection</h2>
+<p>Click <strong>Enable sensors</strong> on the miner page to see CPU temperature and power. Only the small sensor program asks for administrator rights. It needs the free PawnIO driver from <a href="https://pawnio.eu">pawnio.eu</a>.</p>
+<p>With sensors on, Studio slows the miner down from 90 °C, speeds it up again below 86 °C and stops it if the CPU stays at 97 °C or more. <strong>Without sensors there is no temperature protection.</strong> Make sure that your PC has good cooling.</p>
+
+<h2 id="mainnet">Mainnet</h2>
+<p><strong>Mainnet · DeQode</strong> is locked: coming soon – DeQode is not live on Mainnet yet. A new version of Studio will unlock it.</p>
+<p><strong>Mainnet · QHash (GPU)</strong> mines with your graphics card in a pool. You do not need a node for it.</p>
+<p>The optional Mainnet node is a second, separate Ubuntu named QTC-Mainnet-Kit. Open <strong>Mainnet · QHash (GPU) → Setup</strong> and follow the page. Unlike the Testnet setup, this one asks you to confirm steps in a Linux window.</p>
+
+<h2 id="pool">Pool mining with QHash</h2>
+<ol><li>Open <strong>Mainnet · QHash (GPU)</strong>.</li><li>Let Studio download <strong>SRBMiner-MULTI</strong>. It comes from its original release page and is checked against a fixed SHA-256. It is a separate program by its own author, with its own license and developer fee. Antivirus programs often flag miners. Do not turn your protection off. If you are unsure, do not use it.</li><li>Enter your <strong>public</strong> Qubitcoin address and choose a pool and your graphics card.</li><li>Start and stop the miner on the same page.</li></ol>
+
+<h2 id="existing">You already have a Testnet kit</h2>
+<p>If a complete <strong>QTC-Testnet-Kit</strong> is already installed, Studio uses it as it is. Open <strong>Nodes</strong>, start the Testnet node and wait for <strong>In sync</strong>. If you click <strong>Set up everything</strong> anyway, a complete kit is recognised and not changed.</p>
+
+<h2 id="lab">Research Lab</h2>
+<p>The Lab tests run offline and use no real coins. Start with <strong>DeQode</strong>, which checks the miner on simulated jobs. <strong>Compare</strong> and <strong>Workers</strong> measure decoders and worker counts on your PC. <strong>PQ Wallet</strong> shows post-quantum signatures on a private test chain. The Lab needs a running Ubuntu. For the offline tests you can type <code>QTC-Testnet-Kit</code> as the distribution while mining is off. The signature load test and the PQ wallet need a separate Ubuntu with Python 3.12 or newer. Results stay on your PC.</p>
+
+<h2 id="troubleshooting">Troubleshooting</h2>
+<ul>
+<li><strong>“Virtualization is switched off”:</strong> open the BIOS/UEFI of your PC and turn on Intel VT-x or AMD SVM. The manual of your mainboard or laptop shows where. Then click <strong>Try again</strong>.</li>
+<li><strong>The setup stops while downloading:</strong> check the internet connection and click <strong>Try again</strong>.</li>
+<li><strong>The setup stops while compiling:</strong> close large programs, keep at least 25 GB free and click <strong>Try again</strong>.</li>
+<li><strong>“An older, unfinished kit was found”:</strong> a previous manual setup did not finish. Studio does not touch it, because it could contain a wallet. Ask for help before you delete anything.</li>
+<li><strong>Port 18452 is in use:</strong> a second Testnet node is running in another Ubuntu. Stop that node yourself and try again.</li>
+<li><strong>The node finds no peers:</strong> wait a few minutes. A firewall or VPN can block the connection.</li>
+<li><strong>The CPU sensors stay empty:</strong> install the PawnIO driver, then click <strong>Enable sensors</strong> again.</li>
+<li><strong>“The program check failed”:</strong> files are missing or changed. Extract the original ZIP again into a new folder.</li></ul>
+<p>Never share your seed, private keys or wallet files with anybody. Studio never asks for them.</p>
+
+<h2 id="license">License and copyright</h2>
+<p>Qubitcoin Studio © 2026 Mr. Bone. All rights to Qubitcoin Studio reserved.</p>
+<p>The CPU miner Trial 3+ is based on the official Qubitcoin miner and is free software under the GNU GPL, version 2. Its complete source code is in <code>App\Source-Trial3plus</code>. The original authors keep their copyright. The changes are © 2026 Mr. Bone. Other components and their licenses are listed in <code>App\THIRD-PARTY-NOTICES.txt</code>.</p>
+<p>There is no warranty. Mining uses a lot of electricity and puts load on your hardware. You use Studio at your own risk.</p>
+<footer>© 2026 Mr. Bone · Qubitcoin Studio Community 0.8.5.42</footer>
+</main></body></html>

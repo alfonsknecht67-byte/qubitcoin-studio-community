@@ -1,0 +1,2 @@
+Qubitcoin community 6c4f95a4c9b8975526fc7cb2eb32c721ab178cde
+Apply cpu-node.patch then index.patch to a separate checkout of the above revision and use the Linux CPU-only wallet-disabled kit build. See setup_node.py. Separate local PC build, not a network upgrade. See LICENSE. The additional option -indexhashthreads accepts 1 through 16. Studio requests 16 only for the opt-in launch. Database cursor and index mutations remain serial. Every record must pass the original checks and the stored key check. No validation results are cached between launches.

@@ -1,0 +1,259 @@
+--- a/algo/deqode/deqode-stern.c
++++ b/algo/deqode/deqode-stern.c
+@@ -1077,6 +1077,234 @@
+    return false;
+ }
+ 
++#if defined(__BMI2__) && defined(__AVX2__) && !defined(__SHA__) && defined(__x86_64__)
++/* Offline Trial 3, n=288 r=187. Linear projection of represented syndromes.
++ * The two Pauli planes always use the same positions. A projected weight
++ * cannot exceed the full weight. Candidates must pass the original full test.
++ * Only for the existing swapped join. No changes to the information set,
++ * signature buckets, traversal order, nonce range, or returned witnesses.
++ */
++#include <immintrin.h>
++#ifndef DQ3_UNROLL
++#define DQ3_UNROLL 0
++#endif
++#ifndef DQ3_NIBBLE
++#define DQ3_NIBBLE 1
++#endif
++typedef struct { uint64_t x,z; } dq3_pair;
++typedef struct { dq3_pair a,b; } dq3_packed;
++enum { DQ3_BITS = DQ3_NIBBLE ? 4 : 8, DQ3_VALUES = 1 << DQ3_BITS,
++       DQ3_CHUNKS = 192 / DQ3_BITS, DQ3_TABLE = DQ3_CHUNKS * DQ3_VALUES };
++
++static inline dq3_packed dq3_pack(const uint64_t mask[5], const uint64_t *p)
++{
++    uint64_t x[2]={0,0}, z[2]={0,0};
++    unsigned off=0;
++    for (unsigned j=0;j<5;j++) {
++        const unsigned n=__builtin_popcountll(mask[j]);
++        if (!n) continue;
++        const unsigned k=off/64,b=off%64;
++        uint64_t a=_pext_u64(p[2*j],mask[j]), c=_pext_u64(p[2*j+1],mask[j]);
++        x[k]|=a<<b;
++        z[k]|=c<<b;
++        if (b+n>64) {
++            x[1]|=a>>(64-b);
++            z[1]|=c>>(64-b);
++        }
++        off+=n;
++    }
++    return (dq3_packed){{x[0],z[0]},{x[1],z[1]}};
++}
++
++static inline __m256i dq3_load(const dq3_packed *p) {
++    return _mm256_loadu_si256((const __m256i_u *)(const void *)p);
++}
++
++static inline void dq3_store(dq3_packed *p, __m256i a) {
++    _mm256_storeu_si256((__m256i_u *)(void *)p,a);
++}
++
++/* Present the 187 basis images in a cache-local table. For each value v,
++ * row[v] is the XOR of row[v - highest_bit] and row[highest_bit]. */
++static void dq3_table(const struct dq_solver *s, const uint64_t mask[5], dq3_packed *dst)
++{
++    for (unsigned c=0;c<DQ3_CHUNKS;c++) {
++        dq3_packed *row=dst+c*DQ3_VALUES;
++        dq3_store(row,_mm256_setzero_si256());
++        for (unsigned i=0;i<DQ3_BITS;i++) {
++            const unsigned b=1U<<i, bit=DQ3_BITS*c+i;
++            uint64_t u[10];
++            for (unsigned j=0;j<5;j++) {
++                const size_t v=(j*24U+bit/8)*256U+(1U<<(bit%8));
++                memcpy(u+2*j,s->tab+v*2,16);
++            }
++            const dq3_packed p=dq3_pack(mask,u);
++            const __m256i m=dq3_load(&p);
++            for (unsigned k=0;k<b;k++)
++                dq3_store(row+k+b, _mm256_xor_si256(dq3_load(row+k),m));
++        }
++    }
++}
++
++static inline dq3_packed dq3_lookup(const dq3_packed *tab, const uint64_t *syndrome)
++{
++    const unsigned char *v=(const unsigned char *)syndrome;
++    __m256i a=_mm256_setzero_si256(), b=a, c=a, d=a;
++    #pragma GCC unroll 6
++    for (unsigned j=0;j<24;j+=4) {
++#if DQ3_NIBBLE
++#define DQ3_GET(i) _mm256_xor_si256(dq3_load(tab+32*(i)+(v[i]&15)),dq3_load(tab+32*(i)+16+(v[i]>>4)))
++#else
++#define DQ3_GET(i) dq3_load(tab+256*(i)+v[i])
++#endif
++        a=_mm256_xor_si256(a,DQ3_GET(j));
++        b=_mm256_xor_si256(b,DQ3_GET(j+1));
++        c=_mm256_xor_si256(c,DQ3_GET(j+2));
++        d=_mm256_xor_si256(d,DQ3_GET(j+3));
++#undef DQ3_GET
++    }
++    dq3_packed p;
++    dq3_store(&p,_mm256_xor_si256(_mm256_xor_si256(a,b),_mm256_xor_si256(c,d)));
++    return p;
++}
++
++static inline int dq3_count(dq3_pair a,dq3_pair b) {
++    return __builtin_popcountll((a.x^b.x)|(a.z^b.z));
++}
++
++static inline dq3_pair dq3_xor(dq3_pair a, dq3_pair b) {
++    return (dq3_pair){a.x^b.x,a.z^b.z};
++}
++
++/* Alternate layout for relaxed weights. Keep the two pairs in one cache
++ * line whenever possible, count both words with no conditional cutoff.
++ * The old solver remains the authority for checking a surviving witness. */
++static bool dq3_wide(struct dq_solver *s, const uint64_t *syndromes, size_t count,
++                     dq_batch_witness_fn on_witness, void *ctx,
++                     const volatile uint8_t *abort_flag, double *progress)
++{
++    const size_t L=s->left_count, R=s->right_count;
++    uint32_t *bucket=s->batch_bucket;
++    const int w=s->w;
++    dq3_packed *table=(dq3_packed *)(void *)s->batch_p;
++    dq3_table(s,s->pivot_masks,table);
++    dq3_packed *targets=(dq3_packed *)(void *)s->batch_proj;
++    dq3_packed *right=targets+s->batch_cap;
++    for (size_t t=0;t<count;t++) {
++        const uint32_t k=bucket[s->batch_sig[t]]++;
++        s->batch_order[k]=(uint32_t)t;
++        targets[k]=dq3_lookup(table,syndromes+3*t);
++    }
++    memmove(bucket+1,bucket,(s->bucket_slots-1)*sizeof(*bucket));
++    bucket[0]=0;
++    for (size_t j=0;j<R;j++) right[j]=dq3_pack(s->pivot_masks,s->right_p+j*10);
++    for (size_t li=0;li<L;li++) {
++        if (abort_flag && *abort_flag) {
++            if (progress) *progress=(double)li/(double)L;
++            return false;
++        }
++        const uint64_t *pl=s->left_p+li*10;
++        const dq3_packed left=dq3_pack(s->pivot_masks,pl);
++        const uint32_t sig=s->left_sig[li];
++        for (size_t ri=0;ri<R;ri++) {
++            const uint32_t key=sig^s->right_sig[ri], hi=bucket[key+1];
++            const dq3_pair a=dq3_xor(left.a,right[ri].a);
++            const dq3_pair b=dq3_xor(left.b,right[ri].b);
++            for (uint32_t k=bucket[key];k<hi;k++) {
++                const int wt=dq3_count(a,targets[k].a)+dq3_count(b,targets[k].b);
++                if (__builtin_expect(wt<=w,0)) {
++                    const size_t t=s->batch_order[k];
++                    uint64_t expanded[10];
++                    represent_syndrome(s,syndromes+3*t,expanded);
++                    if (candidate(s,pl,s->right_p+ri*10,expanded) &&
++                        on_witness(ctx,t,s->cand_x,s->cand_z)) {
++                        if (progress) *progress=(double)(li+1)/(double)L;
++                        return true;
++                    }
++                }
++            }
++        }
++    }
++    if (progress) *progress=1;
++    return false;
++}
++
++static bool dq3_join(struct dq_solver *s, const uint64_t *syndromes, size_t count,
++                     dq_batch_witness_fn on_witness, void *ctx,
++                     const volatile uint8_t *abort_flag, double *progress)
++{
++    const size_t L=s->left_count, R=s->right_count;
++    uint32_t *bucket=s->batch_bucket;
++    const int w=s->w;
++    if (w>36) return dq3_wide(s,syndromes,count,on_witness,ctx,abort_flag,progress);
++    uint64_t mask[5];
++    memcpy(mask,s->pivot_masks,sizeof(mask));
++    for (int j=0;j<s->window_bits;j++) {
++        unsigned q=(unsigned)s->window_columns[j]%288U;
++        mask[q/64]&=~(UINT64_C(1)<<(q%64));
++    }
++    /* batch_p is raw storage reserved for the swapped join. The caller has
++     * verified its capacity. No expanded syndrome is needed until a hit. */
++    dq3_packed *table=(dq3_packed *)(void *)s->batch_p;
++    dq3_table(s,mask,table);
++    dq3_pair *hot=(dq3_pair *)(void *)s->batch_proj;
++    dq3_pair *cold=hot+s->batch_cap;
++    dq3_packed *right=(dq3_packed *)(void *)(cold+s->batch_cap);
++    for (size_t t=0;t<count;t++) {
++        uint32_t k=bucket[s->batch_sig[t]]++;
++        s->batch_order[k]=(uint32_t)t;
++        dq3_packed p=dq3_lookup(table,syndromes+3*t);
++        hot[k]=p.a;
++        cold[k]=p.b;
++    }
++    memmove(bucket+1,bucket,(s->bucket_slots-1)*sizeof(*bucket));
++    bucket[0]=0;
++    for (size_t j=0;j<R;j++) right[j]=dq3_pack(mask,s->right_p+j*10);
++    for (size_t li=0;li<L;li++) {
++        if (abort_flag && *abort_flag) {
++            if (progress) *progress=(double)li/(double)L;
++            return false;
++        }
++        const uint64_t *pl=s->left_p+li*10;
++        const dq3_packed left=dq3_pack(mask,pl);
++        const uint32_t sig=s->left_sig[li];
++        for (size_t ri=0;ri<R;ri++) {
++            const uint32_t key=sig^s->right_sig[ri], hi=bucket[key+1];
++            const dq3_pair a=dq3_xor(left.a,right[ri].a);
++            const dq3_pair b=dq3_xor(left.b,right[ri].b);
++            uint32_t k=bucket[key];
++            while (k<hi) {
++#if DQ3_UNROLL
++                if (w<=36 && k+4<=hi) {
++                    const int u=dq3_count(a,hot[k]), v=dq3_count(a,hot[k+1]);
++                    const int x=dq3_count(a,hot[k+2]), y=dq3_count(a,hot[k+3]);
++                    if (__builtin_expect(!((u<=w)|(v<=w)|(x<=w)|(y<=w)),1)) {
++                        k+=4;
++                        continue;
++                    }
++                }
++#endif
++                const int first=dq3_count(a,hot[k]);
++                if (w<=36 && first>w) {++k;continue;}
++                if (__builtin_expect(first+dq3_count(b,cold[k])<=w,0)) {
++                    const size_t t=s->batch_order[k];
++                    uint64_t expanded[10];
++                    represent_syndrome(s,syndromes+3*t,expanded);
++                    if (candidate(s,pl,s->right_p+ri*10,expanded) &&
++                        on_witness(ctx,t,s->cand_x,s->cand_z)) {
++                        if (progress) *progress=(double)(li+1)/(double)L;
++                        return true;
++                    }
++                }
++                ++k;
++            }
++        }
++    }
++    if (progress) *progress=1;
++    return false;
++}
++
++#endif
+ bool dq_solver_join_batch( struct dq_solver *s, const uint64_t *syndromes, size_t count,
+                            dq_batch_witness_fn on_witness, void *context,
+                            const volatile uint8_t *abort_flag, double *progress )
+@@ -1137,6 +1365,21 @@
+       bucket[ sig[t] + 1 ]++;
+    }
+    for ( size_t i = 1; i < slots; i++ ) bucket[i] += bucket[i-1];
++#if defined(__BMI2__) && defined(__AVX2__) && !defined(__SHA__) && defined(__x86_64__)
++   if (s->n==288 && s->nw==5 && s->r==187 && s->rw==3 && s->chunks==24 &&
++       s->pw==10 && s->use_projection && s->batch_cap<=65536 && R<=65536 &&
++       s->batch_cap*80>=DQ3_TABLE*sizeof(dq3_packed) && (s->w==35 || s->w==36 || s->w==44))
++   {
++       _Static_assert(sizeof(dq3_packed)==sizeof(dq_projection),"storage mismatch");
++       size_t needed=s->batch_cap+R;
++       if (needed>s->proj_capacity) {
++           dq_projection *mem=realloc(s->batch_proj,needed*sizeof(*mem));
++           if (mem) { s->batch_proj=mem; s->proj_capacity=needed; }
++       }
++       if (needed<=s->proj_capacity)
++           return dq3_join(s,syndromes,count,on_witness,context,abort_flag,progress);
++   }
++#endif
+    // After placing through bucket[sig]++, shift the starts back.
+    for ( size_t t = 0; t < count; t++ )
+    {
