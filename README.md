@@ -2,12 +2,14 @@
 
 Version 0.8.5.42 · © 2026 Mr. Bone
 
+## [⬇ Download Qubitcoin Studio for Windows (ZIP, 55 MB)](https://github.com/alfonsknecht67-byte/qubitcoin-studio-community/raw/main/Qubitcoin-Studio-Community-0.8.5.42.zip)
+
 A Windows app to mine DeQode on Testnet with your CPU, mine QHash on Mainnet with your graphics card in a pool, and try the Research Lab.
 DeQode on Mainnet is locked ("coming soon") until it is live there.
 
-## Download
+## Install
 
-1. Download `Qubitcoin-Studio-Community-0.8.5.42.zip` from this page (open the file, then click the download button).
+1. [Download the ZIP](https://github.com/alfonsknecht67-byte/qubitcoin-studio-community/raw/main/Qubitcoin-Studio-Community-0.8.5.42.zip).
 2. Extract the whole ZIP to a folder on drive C:.
 3. Open `Qubitcoin Studio.exe` and click **Set up everything**.
 
